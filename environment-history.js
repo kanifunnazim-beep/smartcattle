@@ -42,9 +42,12 @@
     if (!payload) return;
     const {start,end,bucket_seconds:step,rows} = payload;
     const map = new Map(rows.map(row => [row.bucket_start,row]));
+    const extra = selected.mode==='dates' && step===3600 && Array.isArray(payload.estimates)
+      ? payload.estimates.filter(e=>e && !map.has(e.bucket_start) && e.bucket_start>=start && e.bucket_start<end) : [];
+    const estimated = new Map(extra.map(r=>[r.bucket_start,r]));
     const slots = [];
     for (let t=Math.floor(start/step)*step;t<end;t+=step) {
-      slots.push({start:Math.max(t,start), end:Math.min(t+step,end), row:map.get(t) || null});
+      slots.push({start:Math.max(t,start), end:Math.min(t+step,end), row:map.get(t) || null, estimate:estimated.get(t) || null});
     }
     fields.forEach(field => {
       const card = text('section','', 'eh-card');
@@ -52,7 +55,8 @@
       const swatch = text('span','', 'eh-swatch'); swatch.style.background = field.color;
       swatch.setAttribute('aria-hidden','true'); heading.prepend(swatch); card.append(heading);
       const valid = rows.filter(row => Number.isFinite(row[field.key]) && row[field.key+'_count'] > 0);
-      if (!valid.length) {
+      const estimatedValues=extra.map(r=>r[field.key]).filter(Number.isFinite);
+      if (!valid.length && !estimatedValues.length) {
         card.append(text('p','Tidak ada pembacaan '+field.name.toLowerCase()+' pada periode ini.','eh-note'));
         charts.append(card); return;
       }
@@ -60,11 +64,12 @@
       const average = valid.reduce((sum,row)=>sum+row[field.key]*row[field.key+'_count'],0)/count;
       const actualMin = Math.min(...valid.map(row=>row[field.key+'_min']));
       const actualMax = Math.max(...valid.map(row=>row[field.key+'_max']));
-      card.append(text('p',`Rata-rata ${number(average)} ${field.unit} · Minimum ${number(actualMin)} · Maksimum ${number(actualMax)} ${field.unit} · ${number(count,0)} pembacaan`, 'eh-summary'));
+      if (count) card.append(text('p',`Rata-rata ${number(average)} ${field.unit} · Minimum ${number(actualMin)} · Maksimum ${number(actualMax)} ${field.unit} · ${number(count,0)} pembacaan`, 'eh-summary'));
+      if (estimatedValues.length) card.append(text('p',(count?'':'Tidak ada pembacaan sensor. ')+'Garis abu-abu: estimasi tersimpan ('+estimatedValues.length+' jam). Ringkasan sensor tidak memasukkan estimasi.', 'eh-note'));
       charts.append(card);
       const width = Math.max(260,card.clientWidth-32), height = 220;
       const left=54, right=16, top=16, bottom=42, plotW=width-left-right, plotH=height-top-bottom;
-      const values = valid.map(row=>row[field.key]);
+      const values = valid.map(row=>row[field.key]).concat(estimatedValues);
       const low = Math.min(...values), high = Math.max(...values);
       const pad = Math.max((high-low)*0.15,field.key==='ammonia_ppm' ? 0.02 : 0.5);
       let min=low-pad, max=high+pad;
@@ -86,6 +91,16 @@
         const label = new Intl.DateTimeFormat('id-ID',{timeZone:'Asia/Jakarta',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
           ...(end-start>86400 ? {day:'2-digit',month:'2-digit'} : {})}).format(timestamp*1000);
         svg.append(svgNode('text',{x:left+plotW*i/(ticks-1),y:height-13,'text-anchor':i===0?'start':i===ticks-1?'end':'middle'},label));
+      }
+      // Draw only adjacent available intervals. Do not invent values for unfilled hours.
+      let previous=null;
+      for (const slot of slots) {
+        const v=slot.row?.[field.key] ?? slot.estimate?.[field.key];
+        if (!Number.isFinite(v)) { previous=null; continue; }
+        if (previous && (slot.estimate || previous.slot.estimate)) svg.append(svgNode('line',{
+          x1:x(previous.slot),y1:y(previous.v),x2:x(slot),y2:y(v),stroke:'#64748b','stroke-width':2,'data-series':'estimate'}));
+        if (slot.estimate) svg.append(svgNode('circle',{cx:x(slot),cy:y(v),r:2.5,fill:'#64748b','data-series':'estimate'}));
+        previous={slot,v};
       }
       let segment=[];
       function flush() {
@@ -110,6 +125,7 @@
         const range=stamp(slot.start)+' – '+stamp(slot.end);
         detail.textContent=Number.isFinite(row?.[field.key])
           ? `${range} · Rata-rata ${number(row[field.key])} ${field.unit} · Min ${number(row[field.key+'_min'])} · Maks ${number(row[field.key+'_max'])} ${field.unit} · ${number(row[field.key+'_count'],0)} pembacaan`
+          : Number.isFinite(slot.estimate?.[field.key]) ? range+' · Estimasi tersimpan: '+number(slot.estimate[field.key])+' '+field.unit+' (bukan pembacaan sensor).'
           : range+' · Tidak ada pembacaan; bukan nilai nol.';
       }
       function point(event) {
@@ -134,7 +150,7 @@
     charts.hidden=true; payload=null; lastLoaded=0;
     const timeout=setTimeout(()=>controller.abort(),15000);
     try {
-      const response=await fetch('api-environment-history.php?'+new URLSearchParams(selected),{signal:controller.signal});
+      const response=await fetch('api-environment-history.php?'+new URLSearchParams(selected.mode==='dates'?{...selected,include_estimates:1}:selected),{signal:controller.signal});
       const result=await response.json();
       if (!response.ok || result.status!=='success') throw new Error(result.message || 'Riwayat belum dapat dimuat.');
       if (!Array.isArray(result.rows) || result.rows.length>1000 || !Number.isFinite(result.start) ||
@@ -150,8 +166,11 @@
       message.textContent=count>0
         ? `${period}. ${number(count,0)} catatan, rata-rata per ${result.bucket_seconds/60} menit.${last}`
         : `Tidak ada data pada periode ${period}.${last} Gunakan pilihan tanggal atau tombol “Tanggal data terakhir”.`;
-      charts.hidden=count===0;
-      if(count>0) render();
+      const nEst=selected.mode==='dates' && Array.isArray(result.estimates)?result.estimates.length:0;
+      if (nEst) message.textContent=period+'. '+number(count,0)+' catatan sensor · '+nEst+' jam estimasi tersimpan · interval 1 jam.'+last;
+      if (result.estimate_unavailable) message.textContent+=' Estimasi tidak dapat dibaca.';
+      charts.hidden=!count&&!nEst;
+      if(!charts.hidden) render();
     } catch(error) {
       if(id!==sequence) return;
       payload=null; charts.hidden=true; message.dataset.error='true';

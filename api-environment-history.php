@@ -57,6 +57,32 @@ try {
     $db->set_charset('utf8mb4');
     $db->query("SET time_zone = '+07:00'");
     set_time_limit(10);
+    // Explicit historical chart opt-in; legacy consumers and 24h keep sensor-only behavior.
+    $estimates = [];
+    $estUnavailable = false;
+    $lo = max($start->format('Y-m-d H:i:s'), '2026-11-09 11:00:00');
+    $hi = min($end->format('Y-m-d H:i:s'), $now->format('Y-m-d H:i:s'), '2026-11-21 00:00:00');
+    if (($_GET['mode'] ?? '') === 'dates' && ($_GET['include_estimates'] ?? '') === '1' && $lo < $hi) {
+        try {
+            $es = $db->prepare('SELECT /*+ MAX_EXECUTION_TIME(1500) */ UNIX_TIMESTAMP(waktu_wib) AS t,
+                suhu_c, kelembapan_persen, amonia_ppm FROM smart_cattle_analisis.estimasi_lingkungan_jam
+                WHERE waktu_wib >= ? AND waktu_wib < ? AND MINUTE(waktu_wib)=0 AND SECOND(waktu_wib)=0
+                ORDER BY waktu_wib');
+            $es->bind_param('ss',$lo,$hi);
+            $es->execute();
+            $rs=$es->get_result();
+            while ($er=$rs->fetch_assoc()) {
+                $t=(int)$er['t'];
+                $estimates[$t]=['bucket_start'=>$t, 'temperature'=>(float)$er['suhu_c'],
+                    'humidity'=>(float)$er['kelembapan_persen'], 'ammonia_ppm'=>(float)$er['amonia_ppm']];
+            }
+            $es->close();
+            if ($estimates) $bucket=3600;
+        } catch (mysqli_sql_exception $e) {
+            $estimates=[]; $estUnavailable=true;
+            error_log('SmartCattle estimates unavailable: '.(int)$e->getCode());
+        }
+    }
     // Bare indexed recorded_at in WHERE; database returns at most 745 aggregated rows.
     $query = $db->prepare('SELECT /*+ MAX_EXECUTION_TIME(2000) */
         FLOOR(UNIX_TIMESTAMP(recorded_at) / ?) * ? AS bucket_start,
@@ -83,6 +109,7 @@ try {
                 (($key === 'bucket_start' || $key === 'samples' || str_ends_with($key, '_count'))
                     ? (int)$value : (float)$value);
         }
+        unset($estimates[$row['bucket_start']]); // A real row wins for the whole hour.
         $rows[] = $row;
     }
     $query->close();
@@ -95,7 +122,7 @@ try {
         'start'=>$start->getTimestamp(), 'end'=>$end->getTimestamp(),
         'bucket_seconds'=>$bucket, 'generated_at'=>$now->format(DATE_ATOM),
         'latest_at'=>isset($latest['recorded_at']) ? (new DateTimeImmutable($latest['recorded_at']))->format(DATE_ATOM) : null,
-        'rows'=>$rows
+        'rows'=>$rows, 'estimates'=>array_values($estimates), 'estimate_unavailable'=>$estUnavailable
     ]);
 } catch (InvalidArgumentException $error) {
     ehReply(['status'=>'error', 'message'=>$error->getMessage()], 400);
